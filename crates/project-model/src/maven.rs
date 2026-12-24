@@ -14,7 +14,7 @@ use std::{
     borrow::Cow,
     cmp::Ordering,
     collections::VecDeque,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{Arc, LazyLock, Mutex},
     time::Instant,
 };
@@ -2777,54 +2777,53 @@ fn source_roots(eff: &Effective) -> Vec<SourceRoot> {
             eff.dir.join(path)
         }
     };
-    let mut roots = vec![
-        SourceRoot {
-            path: resolve(eff.source_dir.as_deref().unwrap_or("src/main/java")),
-            kind: SourceRootKind::Main,
-        },
-        SourceRoot {
-            path: resolve(eff.test_source_dir.as_deref().unwrap_or("src/test/java")),
-            kind: SourceRootKind::Test,
-        },
-    ];
+    let mut roots = Vec::new();
+    let mut add = |path: PathBuf, kind, configured| {
+        let path = if path.components().any(|part| part == Component::ParentDir) {
+            crate::canonicalize(&path).unwrap_or(path)
+        } else {
+            path
+        };
+        // 显式配置的目录可能稍后才创建。
+        let keep = match path.metadata() {
+            Ok(metadata) => metadata.is_dir(),
+            Err(err) => configured && err.kind() == std::io::ErrorKind::NotFound,
+        };
+        if keep {
+            roots.push(SourceRoot { path, kind });
+        }
+    };
+    add(
+        resolve(eff.source_dir.as_deref().unwrap_or("src/main/java")),
+        SourceRootKind::Main,
+        eff.source_dir.is_some(),
+    );
+    add(
+        resolve(eff.test_source_dir.as_deref().unwrap_or("src/test/java")),
+        SourceRootKind::Test,
+        eff.test_source_dir.is_some(),
+    );
     for source in &eff.extra_sources {
-        roots.push(SourceRoot {
-            path: resolve(source),
-            kind: SourceRootKind::Main,
-        });
+        add(resolve(source), SourceRootKind::Main, true);
     }
     for source in &eff.extra_test_sources {
-        roots.push(SourceRoot {
-            path: resolve(source),
-            kind: SourceRootKind::Test,
-        });
+        add(resolve(source), SourceRootKind::Test, true);
     }
     // GMavenPlus / groovy-eclipse-compiler 联合编译 `src/main/groovy` 里的 Java 文件
     if eff.groovy_sources {
-        roots.push(SourceRoot {
-            path: eff.dir.join("src/main/groovy"),
-            kind: SourceRootKind::Main,
-        });
-        roots.push(SourceRoot {
-            path: eff.dir.join("src/test/groovy"),
-            kind: SourceRootKind::Test,
-        });
+        add(eff.dir.join("src/main/groovy"), SourceRootKind::Main, false);
+        add(eff.dir.join("src/test/groovy"), SourceRootKind::Test, false);
     }
     // 注解处理器等生成的源码
     for generated in ["target/generated-sources", "target/generated-test-sources"] {
         if let Ok(entries) = std::fs::read_dir(eff.dir.join(generated)) {
             for entry in entries.flatten() {
-                if entry.path().is_dir() {
-                    roots.push(SourceRoot {
-                        path: entry.path(),
-                        kind: SourceRootKind::Generated,
-                    });
-                }
+                add(entry.path(), SourceRootKind::Generated, false);
             }
         }
     }
     let mut seen = FxHashSet::default();
-    roots.retain(|root| root.path.is_dir() && seen.insert((root.path.clone(), root.kind)));
+    roots.retain(|root| seen.insert((root.path.clone(), root.kind)));
     roots
 }
 
@@ -5337,6 +5336,160 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn maven_source_root_aliases_are_canonical_before_scanning() {
+        for tools in ["a-tools", "z-tools"] {
+            let dir = temp_dir(tools);
+            let runner = dir.join(tools).join("runner");
+            let app = dir.join("app/src/main/java");
+            let item = app.join("example/client/Item.java");
+            write(&item, "package example.client; class Item {}\n");
+            std::fs::create_dir_all(&runner).unwrap();
+            std::fs::create_dir_all(dir.join("app/src/test/java")).unwrap();
+            std::fs::create_dir_all(dir.join("app/src/generated")).unwrap();
+            let dir = crate::canonicalize(&dir).unwrap();
+            let runner = dir.join(tools).join("runner");
+            let eff = Effective {
+                dir: runner.clone(),
+                properties: [("project.basedir".to_owned(), runner.display().to_string())]
+                    .into_iter()
+                    .collect(),
+                source_dir: Some(
+                    "${project.basedir}/../../app/src/main/java/example/client".into(),
+                ),
+                test_source_dir: Some("../../app/src/test/java".into()),
+                extra_sources: vec![
+                    "../../app/src/main/java/example/client".into(),
+                    "../../app/src/generated".into(),
+                ],
+                extra_test_sources: vec!["../../app/src/late-test".into()],
+                ..Effective::default()
+            };
+            let roots = source_roots(&eff);
+            assert_eq!(
+                roots
+                    .iter()
+                    .map(|r| (r.path.clone(), r.kind))
+                    .collect::<Vec<_>>(),
+                [
+                    (
+                        dir.join("app/src/main/java/example/client"),
+                        SourceRootKind::Main
+                    ),
+                    (dir.join("app/src/test/java"), SourceRootKind::Test),
+                    (dir.join("app/src/generated"), SourceRootKind::Main),
+                    (runner.join("../../app/src/late-test"), SourceRootKind::Test),
+                ],
+                "{tools}"
+            );
+            let mut scan_roots = vec![dir.join("app/src/main/java"), roots[0].path.clone()];
+            scan_roots.sort();
+            let files = vfs::load_java_files(&scan_roots, &vfs::SourceEncodings::default());
+            assert_eq!(files.len(), 1, "{tools}");
+            assert_eq!(
+                files[0].path,
+                crate::canonicalize(&item).unwrap(),
+                "{tools}"
+            );
+            std::fs::create_dir_all(dir.join("app/src/late-test")).unwrap();
+            assert_eq!(source_roots(&eff)[3].path, dir.join("app/src/late-test"));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn source_ownership_and_encoding_agree_on_overlapping_roots() {
+        use base_db::{
+            ModuleId, ProjectGraph,
+            SourceRootKind::{Generated, Main, Test},
+        };
+
+        let module = |dir: &str, encoding: &str, roots: &[(&str, SourceRootKind)]| {
+            let mut module = crate::plain_graph(Path::new(dir)).modules.remove(0);
+            module.encoding = Some(encoding.to_owned());
+            module.source_roots = roots
+                .iter()
+                .map(|&(path, kind)| SourceRoot {
+                    path: path.into(),
+                    kind,
+                })
+                .collect();
+            module
+        };
+        let graph = ProjectGraph {
+            modules: vec![
+                module(
+                    "/workspace/runner",
+                    "GBK",
+                    &[
+                        ("/workspace/app/src/example/client", Main),
+                        ("/workspace/shared/java", Main),
+                        ("/workspace/runner-only/java", Test),
+                    ],
+                ),
+                module(
+                    "/workspace/app",
+                    "UTF-8",
+                    &[
+                        ("/workspace/app/src", Main),
+                        ("/workspace/app/src/test", Test),
+                        ("/workspace/app/src/generated", Generated),
+                        ("/workspace/app/src/generated", Test),
+                    ],
+                ),
+                module(
+                    "/workspace/app/src/nested",
+                    "UTF-16LE",
+                    &[("/workspace/app/src/nested/java", Main)],
+                ),
+                module(
+                    "/workspace/other",
+                    "Shift_JIS",
+                    &[("/workspace/shared/java", Test)],
+                ),
+            ],
+            ..ProjectGraph::default()
+        };
+        let encodings = vfs::SourceEncodings::new(graph.source_root_encodings());
+        for (path, owner, kind) in [
+            (
+                "/workspace/app/src/example/client/Item.java",
+                ModuleId(1),
+                Main,
+            ),
+            ("/workspace/app/src/test/ItemTest.java", ModuleId(1), Test),
+            (
+                "/workspace/app/src/generated/Generated.java",
+                ModuleId(1),
+                Generated,
+            ),
+            (
+                "/workspace/app/src/nested/java/Nested.java",
+                ModuleId(2),
+                Main,
+            ),
+            ("/workspace/shared/java/Shared.java", ModuleId(0), Main),
+            (
+                "/workspace/runner-only/java/External.java",
+                ModuleId(0),
+                Test,
+            ),
+        ] {
+            let path = Path::new(path);
+            let (module, root) = graph.source_root_of(path).unwrap();
+            assert_eq!((module, root.kind), (owner, kind), "{}", path.display());
+            assert_eq!(
+                encodings.for_path(path),
+                graph
+                    .module(owner)
+                    .encoding
+                    .as_deref()
+                    .and_then(vfs::encoding_for_label),
+                "{}",
+                path.display()
+            );
+        }
+    }
     #[test]
     fn missing_artifacts_are_downloadable() {
         let dir = temp_dir("fetch");

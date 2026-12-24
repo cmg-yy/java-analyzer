@@ -968,6 +968,137 @@ fn closed_utf16_maven_entity_resolves_in_mapper() {
     }
 }
 
+#[test]
+fn maven_runner_alias_does_not_hide_same_package_type() {
+    let parent = "<project><modelVersion>4.0.0</modelVersion><groupId>example</groupId>\
+        <artifactId>workspace</artifactId><version>1</version><packaging>pom</packaging>\
+        <modules><module>app</module></modules></project>";
+    let app = "<project><modelVersion>4.0.0</modelVersion><groupId>example</groupId>\
+        <artifactId>app</artifactId><version>1</version></project>";
+    let runner = "<project><modelVersion>4.0.0</modelVersion><groupId>example</groupId>\
+        <artifactId>runner</artifactId><version>1</version><build>\
+        <sourceDirectory>${project.basedir}/../../app/src/main/java/example/client</sourceDirectory>\
+        </build></project>";
+    let caller = "package example.client;\nclass Client { Item item; }\n";
+    let item = "package example.client;\npublic class Item {}\n";
+    let caller_path = "app/src/main/java/example/client/Client.java";
+    let item_path = "app/src/main/java/example/client/Item.java";
+    for tools in ["a-tools", "z-tools"] {
+        let project = TempProject::new(&[
+            ("pom.xml", parent),
+            ("app/pom.xml", app),
+            (&format!("{tools}/runner/pom.xml"), runner),
+            (caller_path, caller),
+            (item_path, item),
+            ("jdk/release", "JAVA_VERSION=\"1.8.0_402\"\n"),
+        ]);
+        // 语义诊断需要标准库；夹具不依赖机器上安装的 JDK。
+        let mut object = class_bytes("java/lang/Object");
+        let superclass = object.len() - 10;
+        object[superclass..superclass + 2].fill(0);
+        write_jar(
+            &project.path("jdk/jre/lib/rt.jar"),
+            &[("java/lang/Object.class", object)],
+        );
+        let mut client = Client::start_with_options(
+            &project.root,
+            json!({
+                "window": { "workDoneProgress": true },
+                "textDocument": { "diagnostic": {} },
+                "workspace": {
+                    "diagnostics": { "refreshSupport": true },
+                    "didChangeWatchedFiles": { "dynamicRegistration": true },
+                },
+            }),
+            json!({ "jdkHome": project.path("jdk"), "maven": { "useCli": false } }),
+        );
+        let wait_for_import = |client: &mut Client| {
+            client.wait_notification("$/progress", |p| {
+                p["token"] == "java-analyzer/load" && p["value"]["kind"] == "end"
+            });
+        };
+        wait_for_import(&mut client);
+        let caller_url = project.url(caller_path);
+        let item_url = project.url(item_path);
+        client.open(&caller_url, caller);
+        let definition = |client: &mut Client| {
+            client.request_raw(
+                "textDocument/definition",
+                json!({ "textDocument": { "uri": caller_url },
+                        "position": position_of(caller, "Item", 0, 1) }),
+            )
+        };
+        let diagnostics = |client: &mut Client, uri: &Url| {
+            client.request_raw(
+                "textDocument/diagnostic",
+                json!({ "textDocument": { "uri": uri } }),
+            )
+        };
+        let assert_resolved = |client: &mut Client, stage: &str| {
+            let expected = json!([{
+                "uri": item_url,
+                "range": { "start": position_of(item, "Item", 0, 0),
+                           "end": position_of(item, "Item", 0, 4) },
+            }]);
+            assert_eq!(definition(client), expected, "{tools}: {stage}");
+            for uri in [&caller_url, &item_url] {
+                let report = diagnostics(client, uri);
+                assert!(
+                    report["items"].as_array().unwrap().iter().all(|d| {
+                        d["code"] != "unresolved-type" && d["code"] != "package-mismatch"
+                    }),
+                    "{tools}: {stage}: {uri}: {report}"
+                );
+            }
+            let symbols = client.request_raw("workspace/symbol", json!({ "query": "Item" }));
+            let uris: Vec<_> = symbols
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|symbol| symbol["name"] == "Item")
+                .map(|symbol| &symbol["location"]["uri"])
+                .collect();
+            assert_eq!(uris, [&json!(item_url)], "{tools}: {stage}");
+        };
+        assert_resolved(&mut client, "unopened");
+        client.open(&item_url, item);
+        assert_resolved(&mut client, "didOpen");
+
+        client.notify_raw(
+            "textDocument/didChange",
+            json!({
+                "textDocument": { "uri": item_url, "version": 2 },
+                "contentChanges": [{ "text": item.replace("Item", "Renamed") }],
+            }),
+        );
+        assert!(definition(&mut client).is_null(), "{tools}: unsaved rename");
+        let report = diagnostics(&mut client, &caller_url);
+        assert!(
+            report["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"] == "unresolved-type"),
+            "{tools}: unsaved rename: {report}"
+        );
+
+        client.notify_raw(
+            "textDocument/didClose",
+            json!({ "textDocument": { "uri": item_url } }),
+        );
+        assert_resolved(&mut client, "didClose");
+        client.notify_raw(
+            "workspace/didChangeWatchedFiles",
+            json!({
+                "changes": [{ "uri": project.url("pom.xml"), "type": 2 }],
+            }),
+        );
+        wait_for_import(&mut client);
+        assert_resolved(&mut client, "reimport");
+        client.shutdown();
+    }
+}
+
 /// `java-analyzer/projectClasspath`：Maven 多模块工程的运行 / 测试类路径，和调试器算的一致。
 /// 请求在导入完成前就发出：服务器等导入完再回复，不返回空结果。
 #[test]

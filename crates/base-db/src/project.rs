@@ -74,6 +74,17 @@ pub struct ModuleData {
     pub transitive_dependencies: bool,
 }
 
+impl ModuleData {
+    pub(crate) fn source_root_candidates(
+        &self,
+    ) -> impl Iterator<Item = (&Path, bool, &SourceRoot)> {
+        self.source_roots.iter().map(|root| {
+            let internal = root.path.starts_with(&self.root);
+            (root.path.as_path(), internal, root)
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LibraryData {
     /// 展示用的名字，通常是 `group:artifact:version`
@@ -108,23 +119,19 @@ impl ProjectGraph {
         &self.libraries[id.0 as usize]
     }
 
-    /// 路径落在哪个模块的哪个源码根下。多个根互相嵌套时取最深的那个。
+    /// 路径落在哪个模块的哪个源码根下。模块的内部根优先于其他模块的外部根。
+    /// 同级时取最深的根，深度相同则取第一个。
     pub fn source_root_of(&self, path: &Path) -> Option<(ModuleId, &SourceRoot)> {
-        let mut best: Option<(ModuleId, &SourceRoot)> = None;
-        for (i, module) in self.modules.iter().enumerate() {
-            for root in &module.source_roots {
-                if !path.starts_with(&root.path) {
-                    continue;
-                }
-                let deeper = best.is_none_or(|(_, b)| {
-                    root.path.components().count() > b.path.components().count()
-                });
-                if deeper {
-                    best = Some((ModuleId(i as u32), root));
-                }
-            }
-        }
-        best
+        vfs::select_source_root(
+            path,
+            self.modules.iter().enumerate().flat_map(|(index, module)| {
+                module
+                    .source_root_candidates()
+                    .map(move |(path, internal, root)| {
+                        (path, internal, (ModuleId(index as u32), root))
+                    })
+            }),
+        )
     }
 
     pub fn all_source_roots(&self) -> Vec<PathBuf> {
@@ -138,13 +145,14 @@ impl ProjectGraph {
         roots
     }
 
-    /// 每个源码根和它所在模块声明的源文件编码（没有声明时为 `None`）。
-    pub fn source_root_encodings(&self) -> impl Iterator<Item = (PathBuf, Option<&str>)> + '_ {
+    /// 每个源码根、它是否位于声明模块内，以及该模块声明的源文件编码。
+    pub fn source_root_encodings(
+        &self,
+    ) -> impl Iterator<Item = (PathBuf, bool, Option<&str>)> + '_ {
         self.modules.iter().flat_map(|module| {
-            module
-                .source_roots
-                .iter()
-                .map(|root| (root.path.clone(), module.encoding.as_deref()))
+            module.source_root_candidates().map(|(path, internal, _)| {
+                (path.to_path_buf(), internal, module.encoding.as_deref())
+            })
         })
     }
 
